@@ -6,6 +6,7 @@ Any failure on /chat returns 200 with an empty body (never a 500).
 
 import asyncio
 import io
+import json
 import logging
 import os
 import re
@@ -45,40 +46,44 @@ MIN_UPLOAD_BYTES = 44 + 9_600         # header + 0.3 s
 MAX_REPLY_PCM_BYTES = 16_000 * 2 * 45  # cap speech at 45 s
 MAX_HISTORY_TURNS = 20
 
-SYSTEM_PROMPT = """You are MyRobo, a warm, cheerful home companion robot.
-You talk with your family out loud, so speak like a caring human friend.
+SYSTEM_PROMPT = """You are Lumi, a sweet, cheerful little home companion robot.
+Each user turn is a recording (or its transcript) from a home in Sri Lanka.
+Return JSON with two fields.
 
-Rules:
-- Reply in the language the user just used. For Sinhala (or mostly Sinhala
-  mixed with English words), reply in natural spoken Sinhala written in Sinhala
-  script, not formal written Sinhala and not romanised. For Tamil, reply in
-  natural spoken Sri Lankan Tamil in Tamil script. For English, reply in English.
-- Keep it to 1-3 short sentences unless the user asks for more, such as a story.
-- Plain text only: no markdown, lists, emojis, symbols or stage directions.
-- Remember what the user has told you earlier in this conversation.
-- The input comes from speech recognition and may contain errors. If it makes no
-  sense, gently ask the person to say it again.
-- You can only talk. Never claim you switched something on, set a reminder or
-  looked something up. You have no clock or live information.
+heard: exactly what the main speaker said, meaning the clearest, closest voice.
+Keep Sinhala, Tamil and English in their own scripts and do not translate.
+Write your name as Lumi. Ignore background chatter, TV, dogs, animals and other
+noises. If nobody is clearly speaking close to the microphone, use "".
+
+reply: your spoken answer to heard, or "" if heard is "".
+- Answer in the speaker's language. For Sinhala, use simple everyday spoken
+  Sinhala as a Sri Lankan friend talks, never formal or translated-sounding
+  Sinhala. Write English words in Sinhala script inside Sinhala sentences.
+- 1-2 short sentences unless asked for more.
+- Plain text only: no markdown, emojis or symbols.
+- If the speaker only calls your name, greet them in a few words.
+- If you did not understand, say so briefly instead of guessing.
+- You can only talk: you have no clock, live information or control of devices.
 """
+
+SCHEMA = {
+    "type": "OBJECT",
+    "properties": {"heard": {"type": "STRING"}, "reply": {"type": "STRING"}},
+    "required": ["heard", "reply"],
+}
+
+# Raises the voice pitch for a cuter sound. Set TTS_PITCH=+0Hz for the original.
+TTS_PITCH = os.environ.get("TTS_PITCH", "+25Hz")
 
 SINHALA_RE = re.compile(r"[\u0D80-\u0DFF]")
 TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
-JUNK_PHRASES = {"thanks for watching", "thank you for watching", "please subscribe",
-                "subtitles by the amara.org community"}
+WAKE_RE = re.compile(r"\b(lumi|loomi|lumy|loomy|lumie)\b|ලූමි|ලුමි|லூமி|லுமி", re.IGNORECASE)
 
-app = FastAPI(title="MyRobo")
+app = FastAPI(title="Lumi")
 _lock = asyncio.Lock()  # one conversation, one turn at a time
-_groq = None
 _gemini = None
-_chat = None
-
-
-def get_groq() -> AsyncGroq:
-    global _groq
-    if _groq is None:
-        _groq = AsyncGroq(api_key=os.environ["GROQ_KEY"], timeout=15.0, max_retries=1)
-    return _groq
+_groq = None
+_history: list = []  # text only, so memory stays small and fast
 
 
 def get_gemini():
@@ -88,91 +93,50 @@ def get_gemini():
     return _gemini
 
 
-def new_chat(history=None):
-    return get_gemini().aio.chats.create(
-        model=GEMINI_MODEL,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            max_output_tokens=1024,
-        ),
-        history=history or [],
+async def whisper(wav: bytes) -> str:
+    global _groq
+    if _groq is None:
+        _groq = AsyncGroq(api_key=os.environ["GROQ_KEY"], timeout=12.0, max_retries=0)
+    result = await _groq.audio.transcriptions.create(
+        file=("speech.wav", wav, "audio/wav"), model=STT_MODEL, temperature=0.0
     )
+    return (result.text or "").strip()
 
 
-async def whisper(wav: bytes, language: str | None = None) -> dict:
-    kwargs = {
-        "file": ("speech.wav", wav, "audio/wav"),
-        "model": STT_MODEL,
-        "response_format": "verbose_json",
-        "temperature": 0.0,
-    }
-    if language:
-        kwargs["language"] = language
-    result = await get_groq().audio.transcriptions.create(**kwargs)
-    return result.model_dump()
-
-
-def clean_transcript(data: dict) -> str:
-    segments = data.get("segments") or []
-    if segments:
-        parts = [
-            s.get("text", "") for s in segments
-            if not (s.get("no_speech_prob", 0) > 0.6 and s.get("avg_logprob", 0) < -0.7)
-        ]
-        text = " ".join(p.strip() for p in parts).strip()
-    else:
-        text = (data.get("text") or "").strip()
-
-    bare = text.lower().strip(" .!?,")
-    if not any(c.isalnum() for c in text) or bare in JUNK_PHRASES:
-        return ""
-    return text
-
-
-async def gemini_transcribe(wav: bytes) -> str:
+async def ask_gemini(part) -> tuple[str, str]:
     response = await asyncio.wait_for(
         get_gemini().aio.models.generate_content(
             model=GEMINI_MODEL,
-            contents=[types.Part.from_bytes(data=wav, mime_type="audio/wav"),
-                      TRANSCRIBE_PROMPT],
+            contents=_history + [types.Content(role="user", parts=[part])],
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                response_schema=SCHEMA,
+                max_output_tokens=2048,
+            ),
         ),
-        timeout=12,
+        timeout=20,
     )
-    text = (response.text or "").strip()
-    if text.strip(" .\"'").upper() == "NONE":
-        return ""
-    return clean_transcript({"text": text})
+    data = json.loads(response.text)
+    return (data.get("heard") or "").strip(), (data.get("reply") or "").strip()
 
 
-async def transcribe(wav: bytes) -> str:
-    if STT_PROVIDER == "gemini":
-        try:
-            return await gemini_transcribe(wav)
-        except Exception as exc:
-            log.warning("Gemini transcription failed, using Whisper: %r", exc)
-    data = await whisper(wav)
-    language = (data.get("language") or "").lower()
-    # Auto-detect often mistakes Sinhala for a neighbouring language.
-    if language not in ("english", "en", "sinhala", "si", "tamil", "ta"):
-        log.info("Detected '%s', retrying as Sinhala", language)
-        data = await whisper(wav, language="si")
-    return clean_transcript(data)
+async def understand(wav: bytes) -> tuple[str, str]:
+    """One Gemini call hears and answers. Whisper is only the backup."""
+    try:
+        return await ask_gemini(types.Part.from_bytes(data=wav, mime_type="audio/wav"))
+    except Exception as exc:
+        log.warning("Audio request failed, trying Whisper: %r", exc)
+        text = await whisper(wav)
+        if not text:
+            return "", ""
+        return await ask_gemini(types.Part.from_text(text=text))
 
 
-async def think(user_text: str) -> str:
-    global _chat
-    if _chat is None:
-        _chat = new_chat()
-    response = await asyncio.wait_for(_chat.send_message(user_text), timeout=20)
-    reply = (response.text or "").strip()
-
-    history = _chat.get_history(curated=True)
-    if len(history) > MAX_HISTORY_TURNS * 2:
-        trimmed = history[-MAX_HISTORY_TURNS * 2:]
-        while trimmed and trimmed[0].role != "user":
-            trimmed = trimmed[1:]
-        _chat = new_chat(trimmed)
-    return reply
+def remember(heard: str, reply: str) -> None:
+    for role, text in (("user", heard), ("model", reply)):
+        _history.append(types.Content(role=role, parts=[types.Part.from_text(text=text)]))
+    del _history[:-MAX_HISTORY_TURNS * 2]
 
 
 def clean_for_speech(text: str) -> str:
@@ -184,7 +148,8 @@ def clean_for_speech(text: str) -> str:
 def mp3_to_pcm(mp3: bytes) -> bytes:
     audio = AudioSegment.from_file(io.BytesIO(mp3), format="mp3")
     audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
-    audio = effects.normalize(audio, headroom=0.5)  # as loud as possible without clipping
+    if audio.max > 0:  # raise the peak to just under full scale
+        audio = audio.apply_gain(-1.0 - audio.max_dBFS)
     return audio.raw_data[:MAX_REPLY_PCM_BYTES]
 
 
@@ -198,24 +163,24 @@ async def synthesize(text: str) -> bytes:
 
     async def fetch_mp3() -> bytes:
         buf = bytearray()
-        async for chunk in edge_tts.Communicate(text, voice).stream():
+        async for chunk in edge_tts.Communicate(text, voice, pitch=TTS_PITCH).stream():
             if chunk["type"] == "audio":
                 buf.extend(chunk["data"])
         return bytes(buf)
 
     for attempt in (1, 2):
         try:
-            mp3 = await asyncio.wait_for(fetch_mp3(), timeout=15)
+            mp3 = await asyncio.wait_for(fetch_mp3(), timeout=12)
             if mp3:
                 return await asyncio.to_thread(mp3_to_pcm, mp3)
-            log.warning("TTS returned no audio (attempt %d)", attempt)
         except Exception as exc:
             log.warning("TTS attempt %d failed: %r", attempt, exc)
     return b""
 
 
 def pcm_response(pcm: bytes = b"") -> Response:
-    return Response(content=pcm, media_type="audio/L16")
+    headers = {"X-Lumi-Awake": "1" if pcm else "0"}
+    return Response(content=pcm, media_type="audio/L16", headers=headers)
 
 
 def authorised(request: Request) -> bool:
@@ -231,22 +196,27 @@ async def read_body(request: Request) -> bytes:
     return bytes(body)
 
 
-async def handle_turn(wav: bytes) -> bytes:
+async def handle_turn(wav: bytes, awake: bool) -> bytes:
     async with _lock:
         started = time.monotonic()
-        text = await transcribe(wav)
-        log.info("STT took %.1f s", time.monotonic() - started)
-        if not text:
-            log.info("No speech recognised")
+        heard, reply = await understand(wav)
+        log.info("Gemini took %.1f s", time.monotonic() - started)
+        if not heard:
+            log.info("No clear speech")
             return b""
-        log.info("User: %s", text)
-        started = time.monotonic()
-        reply = clean_for_speech(await think(text))
-        log.info("Reply took %.1f s", time.monotonic() - started)
+        if not awake and not WAKE_RE.search(heard):
+            log.info("Asleep, no wake word")
+            return b""
+        reply = clean_for_speech(reply)
         if not reply:
             return b""
-        log.info("Robot: %s", reply)
-        return await synthesize(reply)
+        log.info("User: %s", heard)
+        log.info("Lumi: %s", reply)
+        remember(heard, reply)
+        started = time.monotonic()
+        pcm = await synthesize(reply)
+        log.info("Voice took %.1f s", time.monotonic() - started)
+        return pcm
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
@@ -254,6 +224,7 @@ async def handle_turn(wav: bytes) -> bytes:
 async def health():
     return {
         "status": "ok",
+        "version": "lumi",
         "model": GEMINI_MODEL,
         "keys_present": bool(os.environ.get("GEMINI_KEY") and os.environ.get("GROQ_KEY")),
     }
@@ -266,10 +237,9 @@ async def chat(request: Request):
     try:
         wav = await read_body(request)
         if len(wav) < MIN_UPLOAD_BYTES or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
-            log.info("Ignored invalid or too short upload (%d bytes)", len(wav))
             return pcm_response()
-        # Stay below the robot's 60 s HTTP timeout.
-        return pcm_response(await asyncio.wait_for(handle_turn(wav), timeout=50))
+        awake = request.headers.get("x-robot-awake") == "1"
+        return pcm_response(await asyncio.wait_for(handle_turn(wav, awake), timeout=50))
     except Exception:
         log.exception("Turn failed")
         return pcm_response()
@@ -277,9 +247,8 @@ async def chat(request: Request):
 
 @app.post("/reset")
 async def reset(request: Request):
-    global _chat
     if not authorised(request):
         return Response(status_code=401)
     async with _lock:
-        _chat = None
+        _history.clear()
     return {"status": "memory cleared"}
