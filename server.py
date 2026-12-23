@@ -9,13 +9,14 @@ import io
 import logging
 import os
 import re
+import time
 
 import edge_tts
 from fastapi import FastAPI, Request, Response
 from google import genai
 from google.genai import types
 from groq import AsyncGroq
-from pydub import AudioSegment
+from pydub import AudioSegment, effects
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("myrobo")
@@ -24,6 +25,16 @@ log = logging.getLogger("myrobo")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 STT_MODEL = os.environ.get("STT_MODEL", "whisper-large-v3")
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")  # optional shared secret
+# "gemini" hears Sinhala better; "groq" uses Whisper only.
+STT_PROVIDER = os.environ.get("STT_PROVIDER", "gemini").lower()
+
+TRANSCRIBE_PROMPT = (
+    "Transcribe the speech in this audio exactly as spoken. The speaker uses "
+    "Sri Lankan Sinhala, Sri Lankan Tamil or English, sometimes mixed. Write "
+    "Sinhala in Sinhala script, Tamil in Tamil script and English in Latin "
+    "letters. Output only the spoken words. Do not translate or answer them. "
+    "If there is no clear speech, output exactly NONE."
+)
 
 VOICE_SI = "si-LK-ThiliniNeural"
 VOICE_EN = "en-US-AvaNeural"
@@ -70,11 +81,15 @@ def get_groq() -> AsyncGroq:
     return _groq
 
 
-def new_chat(history=None):
+def get_gemini():
     global _gemini
     if _gemini is None:
         _gemini = genai.Client(api_key=os.environ["GEMINI_KEY"])
-    return _gemini.aio.chats.create(
+    return _gemini
+
+
+def new_chat(history=None):
+    return get_gemini().aio.chats.create(
         model=GEMINI_MODEL,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
@@ -114,7 +129,27 @@ def clean_transcript(data: dict) -> str:
     return text
 
 
+async def gemini_transcribe(wav: bytes) -> str:
+    response = await asyncio.wait_for(
+        get_gemini().aio.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[types.Part.from_bytes(data=wav, mime_type="audio/wav"),
+                      TRANSCRIBE_PROMPT],
+        ),
+        timeout=12,
+    )
+    text = (response.text or "").strip()
+    if text.strip(" .\"'").upper() == "NONE":
+        return ""
+    return clean_transcript({"text": text})
+
+
 async def transcribe(wav: bytes) -> str:
+    if STT_PROVIDER == "gemini":
+        try:
+            return await gemini_transcribe(wav)
+        except Exception as exc:
+            log.warning("Gemini transcription failed, using Whisper: %r", exc)
     data = await whisper(wav)
     language = (data.get("language") or "").lower()
     # Auto-detect often mistakes Sinhala for a neighbouring language.
@@ -149,6 +184,7 @@ def clean_for_speech(text: str) -> str:
 def mp3_to_pcm(mp3: bytes) -> bytes:
     audio = AudioSegment.from_file(io.BytesIO(mp3), format="mp3")
     audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
+    audio = effects.normalize(audio, headroom=0.5)  # as loud as possible without clipping
     return audio.raw_data[:MAX_REPLY_PCM_BYTES]
 
 
@@ -197,12 +233,16 @@ async def read_body(request: Request) -> bytes:
 
 async def handle_turn(wav: bytes) -> bytes:
     async with _lock:
+        started = time.monotonic()
         text = await transcribe(wav)
+        log.info("STT took %.1f s", time.monotonic() - started)
         if not text:
             log.info("No speech recognised")
             return b""
         log.info("User: %s", text)
+        started = time.monotonic()
         reply = clean_for_speech(await think(text))
+        log.info("Reply took %.1f s", time.monotonic() - started)
         if not reply:
             return b""
         log.info("Robot: %s", reply)
