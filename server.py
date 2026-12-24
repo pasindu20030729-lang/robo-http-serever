@@ -42,7 +42,7 @@ MAX_HISTORY_TURNS = 20
 ERROR_TEXT = "Aww, sorry, my brain hiccuped. Could you say that again?"
 GREETING = "Yay, hi! I'm listening!"
 WAKE_RE = re.compile(
-    r"\b(?:hey|hi|hay|hei)\W{0,3}(?:lumi|loomi|loomy|lumy|lumie|lumee|lumia)\b"
+    r"\b(?:hey|hi|hay|hei)\W{0,3}(?:lumi|loomi|loomy|lumy|lumie|lumee|lumia|lumey|lu mi|lou me)\b"
     r"|(?:හේ|හායි)\W{0,3}(?:ලූමි|ලුමි)", re.IGNORECASE)
 
 SYSTEM_PROMPT = """You are Lumi, a cute, lively little companion robot living
@@ -160,7 +160,8 @@ async def answer(wav: bytes, awake: bool) -> str:
     if awake:
         heard = await transcribe(wav)
     else:
-        heard = text_of(await whisper(wav, "en", "Hey Lumi."), 0.6)
+        # No prompt here: on unclear audio Whisper can echo it and fake a wake-up.
+        heard = text_of(await whisper(wav, "en"), 0.6)
         match = WAKE_RE.search(heard)
         if not match:
             log.info("No wake phrase in: %s", heard)
@@ -272,7 +273,7 @@ def authorised(request: Request) -> bool:
 @app.api_route("/", methods=["GET", "HEAD"])
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
-    return {"status": "alive", "version": "lumi-4", "groq_key": bool(GROQ_API_KEY)}
+    return {"status": "alive", "version": "lumi-5", "groq_key": bool(GROQ_API_KEY)}
 
 
 @app.post("/chat")
